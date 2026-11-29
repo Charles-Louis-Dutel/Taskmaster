@@ -1,0 +1,37 @@
+programs:
+    sleeper:
+        cmd: "/bin/sleep 300"
+        numprocs: 1
+        autostart: true
+        autorestart: unexpected
+        exitcodes:
+            - 0
+            - 2
+        starttime: 5
+        startretries: 3
+        stopsignal: TERM
+        stoptime: 10
+        stdout: /tmp/sleeper.stdout
+        stderr: /tmp/sleeper.stderr
+        env:
+            STARTED_BY: taskmaster
+            ANSWER: 42
+        workingdir: /tmp
+        umask: 022
+    
+    worker:
+        cmd: "/bin/sleep 60"
+        numprocs: 3
+        autostart: false
+        autorestart: always
+        exitcodes: 0
+        starttime: 2
+        startretries: 2
+        stopsignal: INT
+        stoptime: 5
+        stdout: null
+        stderr: null
+        env:
+            MODE: production
+        workingdir: /tmp
+        umask: 077
