@@ -24,6 +24,25 @@ class ConfigError(Exception):
     pass
 
 
+class UniqueKeyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        self.flatten_mapping(node)
+        mapping = {}
+
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+
+            try:
+                duplicate = key in mapping
+            except TypeError as error:
+                raise ConfigError(f"Invalid YAML mapping key: {key!r}") from error
+            
+            if duplicate:
+                raise ConfigError(f"Duplicate YAML key {key!r} " f"at line {key_node.start_mark.line + 1}")
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+            
+
 @dataclass(frozen=True)
 class ProgramConfig:
     cmd: str
@@ -62,6 +81,8 @@ def _validate_str(name: str, key: str, value: object) -> str:
         raise ConfigError(f"Program '{name}': '{key}' must be a string")
     if not value.strip():
         raise ConfigError(f"Program '{name}': '{key}' must be a non-empty string")
+    if "\0" in value:
+        raise ConfigError(f"Program '{name}': '{key}' must not contain null characters")
     return value
 
 
@@ -188,7 +209,7 @@ def validate_structure(data: object) -> None:
 def load_config(path: str) -> TaskmasterConfig:
     try:
         with open(path, "r", encoding="utf-8") as file:
-            data = yaml.safe_load(file)
+            data = yaml.load(file, Loader=UniqueKeyLoader)
             validate_structure(data)
             programs: dict[str, ProgramConfig] = {}
             for program_name, program_data in data["programs"].items():
