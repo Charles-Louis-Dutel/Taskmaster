@@ -1,15 +1,16 @@
 
 import os
 import shlex
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(
     0,
@@ -57,14 +58,14 @@ class TestManagedProcess(unittest.TestCase):
     def cleanup_process(self, process):
         child = process.process
 
-        if child is None:
-            return
+        try:
+            process.cleanup()
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait(timeout=3)
 
-        if child.poll() is None:
-            child.kill()
-
-        child.wait(timeout=3)
-        process.poll()
+            process.poll()
 
     def wait_for_exit(self, process, timeout=5):
         deadline = time.monotonic() + timeout
@@ -354,6 +355,333 @@ class TestManagedProcess(unittest.TestCase):
 
         self.assertTrue(process.start())
         self.assertEqual(process.state, ProcessState.RUNNING)
+
+
+    # Lifecycle helpers
+
+    def wait_for_state(self, process, state, timeout=5):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            process.update()
+
+            if process.state is state:
+                return
+
+            time.sleep(0.01)
+
+        self.fail(
+            f"Expected state {state.name}, "
+            f"got {process.state.name}"
+        )
+
+    def wait_for_file(self, path, timeout=5):
+        deadline = time.monotonic() + timeout
+
+        while time.monotonic() < deadline:
+            if path.exists():
+                return
+
+            time.sleep(0.01)
+
+        self.fail(f"File was not created: {path}")
+
+    def make_signal_process(self, handler, **kwargs):
+        ready = self.directory / "ready"
+
+        code = (
+            "import signal, time\n"
+            "from pathlib import Path\n"
+            f"{handler}\n"
+            f"Path({str(ready)!r}).touch()\n"
+            "while True:\n"
+            "    time.sleep(0.1)\n"
+        )
+
+        process = self.make_process(
+            cmd=self.python_command(code),
+            **kwargs,
+        )
+
+        self.assertTrue(process.start())
+        self.wait_for_file(ready)
+
+        return process
+
+    # Starting and running states
+
+    def test_starting_before_deadline(self):
+        process = self.make_process(starttime=10)
+
+        self.assertTrue(process.start())
+
+        process.update()
+
+        self.assertEqual(
+            process.state, ProcessState.STARTING
+        )
+
+    def test_starting_to_running(self):
+        process = self.make_process(starttime=1)
+
+        self.assertTrue(process.start())
+
+        self.wait_for_state(
+            process, ProcessState.RUNNING
+        )
+
+        self.assertIsNotNone(process.pid)
+
+    def test_exit_after_running(self):
+        process = self.make_process(
+            cmd="/bin/sleep 2",
+            starttime=1,
+        )
+
+        self.assertTrue(process.start())
+
+        self.wait_for_state(
+            process, ProcessState.RUNNING
+        )
+
+        self.wait_for_state(
+            process, ProcessState.EXITED
+        )
+
+        self.assertEqual(process.exit_code, 0)
+        self.assertIsNone(process.pid)
+
+    def test_external_kill(self):
+        process = self.make_process(starttime=0)
+
+        self.assertTrue(process.start())
+
+        os.kill(process.pid, signal.SIGKILL)
+
+        self.wait_for_state(
+            process, ProcessState.EXITED
+        )
+
+        self.assertEqual(
+            process.exit_code, -signal.SIGKILL
+        )
+
+    # Graceful stop
+
+    def test_stop_inactive(self):
+        process = self.make_process()
+
+        self.assertFalse(process.stop())
+        self.assertEqual(
+            process.state, ProcessState.STOPPED
+        )
+
+    def test_stop_running(self):
+        process = self.make_process(starttime=0)
+
+        self.assertTrue(process.start())
+        self.assertTrue(process.stop())
+
+        self.assertEqual(
+            process.state, ProcessState.STOPPING
+        )
+        self.assertIsNotNone(process.stop_time)
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+        self.assertEqual(
+            process.exit_code, -signal.SIGTERM
+        )
+        self.assertFalse(process.kill_sent)
+        self.assertIsNone(process.pid)
+
+    def test_stop_starting(self):
+        process = self.make_process(starttime=10)
+
+        self.assertTrue(process.start())
+        self.assertEqual(
+            process.state, ProcessState.STARTING
+        )
+
+        self.assertTrue(process.stop())
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+    def test_stop_twice(self):
+        process = self.make_signal_process(
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            starttime=0,
+        )
+
+        self.assertTrue(process.stop())
+
+        stop_time = process.stop_time
+
+        self.assertFalse(process.stop())
+        self.assertEqual(process.stop_time, stop_time)
+
+    def test_custom_stopsignal(self):
+        process = self.make_process(
+            starttime=0,
+            stopsignal="SIGUSR1",
+        )
+
+        self.assertTrue(process.start())
+        self.assertTrue(process.stop())
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+        self.assertEqual(
+            process.exit_code, -signal.SIGUSR1
+        )
+
+    def test_graceful_stop(self):
+        process = self.make_signal_process(
+            "signal.signal(signal.SIGTERM, "
+            "lambda *args: exit(0))",
+            starttime=0,
+            stoptime=5,
+        )
+
+        self.assertTrue(process.stop())
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+        self.assertEqual(process.exit_code, 0)
+        self.assertFalse(process.kill_sent)
+
+    # Forced stop
+
+    def test_force_stop(self):
+        process = self.make_signal_process(
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            starttime=0,
+            stoptime=1,
+        )
+
+        self.assertTrue(process.stop())
+
+        process.update()
+
+        self.assertEqual(
+            process.state, ProcessState.STOPPING
+        )
+        self.assertFalse(process.kill_sent)
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+        self.assertTrue(process.kill_sent)
+        self.assertEqual(
+            process.exit_code, -signal.SIGKILL
+        )
+        self.assertGreaterEqual(
+            time.monotonic() - process.stop_time, 1
+        )
+
+    def test_zero_stoptime(self):
+        process = self.make_signal_process(
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            starttime=0,
+            stoptime=0,
+        )
+
+        self.assertTrue(process.stop())
+
+        process.update()
+
+        self.assertTrue(process.kill_sent)
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+        self.assertEqual(
+            process.exit_code, -signal.SIGKILL
+        )
+
+    def test_kill_sent_once(self):
+        process = self.make_signal_process(
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            starttime=0,
+            stoptime=0,
+        )
+
+        self.assertTrue(process.stop())
+
+        pid = process.pid
+
+        with patch("process.os.killpg") as killpg:
+            for _ in range(5):
+                process.update()
+
+            killpg.assert_called_once_with(
+                pid, signal.SIGKILL
+            )
+
+        self.assertTrue(process.kill_sent)
+
+    # Cleanup
+
+    def test_cleanup_running(self):
+        process = self.make_process(starttime=0)
+
+        self.assertTrue(process.start())
+
+        process.cleanup()
+
+        self.assertIsNone(process.process)
+        self.assertIsNone(process.pid)
+        self.assertEqual(
+            process.state, ProcessState.STOPPED
+        )
+        self.assertEqual(
+            process.exit_code, -signal.SIGKILL
+        )
+
+    def test_cleanup_inactive(self):
+        process = self.make_process()
+
+        process.cleanup()
+        process.cleanup()
+
+        self.assertIsNone(process.process)
+        self.assertEqual(
+            process.state, ProcessState.STOPPED
+        )
+
+    def test_restart_after_stop(self):
+        process = self.make_process(
+            starttime=0,
+            stoptime=1,
+        )
+
+        self.assertTrue(process.start())
+        self.assertTrue(process.stop())
+
+        self.wait_for_state(
+            process, ProcessState.STOPPED
+        )
+
+        self.assertTrue(process.start())
+
+        self.assertEqual(
+            process.state, ProcessState.RUNNING
+        )
+        self.assertIsNone(process.stop_time)
+        self.assertIsNone(process.exit_code)
+        self.assertIsNone(process.error)
+        self.assertFalse(process.kill_sent)
+        self.assertIsNotNone(process.pid)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ class ManagedProcess:
         self.stop_time: float | None = None
         self.exit_code: int | None = None
         self.error: str | None = None
+        self.kill_sent: bool = False
 
     @property
     def pid(self) -> int | None:
@@ -45,13 +46,14 @@ class ManagedProcess:
         """Launch the child process."""
         self.poll()
 
-        if self.pid is not None:
+        if self.process is not None:
             return False
 
         self.start_time = None
         self.stop_time = None
         self.exit_code = None
         self.error = None
+        self.kill_sent = False
 
         try:
             args = shlex.split(self.config.cmd)
@@ -75,14 +77,15 @@ class ManagedProcess:
                     umask=self.config.umask,
                     start_new_session=True,
                 )
-                self.start_time = time.monotonic()
 
-                if self.config.starttime == 0:
-                    self.state = ProcessState.RUNNING
-                else:
-                    self.state = ProcessState.STARTING
+            self.start_time = time.monotonic()
+
+            if self.config.starttime == 0:
+                self.state = ProcessState.RUNNING
+            else:
+                self.state = ProcessState.STARTING
                 
-                return True
+            return True
         except (OSError, ValueError) as error:
             self.error = str(error)
             self.state = ProcessState.BACKOFF
@@ -109,15 +112,84 @@ class ManagedProcess:
 
     def stop(self) -> bool:
         """Request a graceful shutdown."""
-        raise NotImplementedError
+        self.poll()
+
+        if self.process is None:
+            return False
+        
+        if self.state is ProcessState.STOPPING:
+            return False
+        
+        try:
+            sig = getattr(signal, self.config.stopsignal)
+            os.killpg(self.process.pid, sig)
+            self.state = ProcessState.STOPPING
+            self.stop_time = time.monotonic()
+            return True
+        except ProcessLookupError:
+            self.poll()
+            return False
+        except OSError as error:
+            self.error = str(error)
+            return False
 
     def update(self) -> None:
         """Update process state and stop timeout."""
-        raise NotImplementedError
+        self.poll()
+
+        if self.process is None:
+            return
+
+        now = time.monotonic()
+        if self.state is ProcessState.STARTING:
+            if self.start_time is not None:
+                elapsed = now - self.start_time
+                if elapsed >= self.config.starttime:
+                    self.state = ProcessState.RUNNING
+        elif self.state is ProcessState.STOPPING:
+            if self.stop_time is not None and not self.kill_sent:
+                elapsed = now - self.stop_time
+                if elapsed >= self.config.stoptime:
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                        self.kill_sent = True
+                    except ProcessLookupError:
+                        self.poll()
+                        return
+                    except OSError as error:
+                        self.error = str(error)
+                        return
 
     def cleanup(self) -> None:
         """Release resources after process termination."""
-        raise NotImplementedError
+        self.poll()
+
+        if self.process is None:
+            return
+        
+        self.state = ProcessState.STOPPING
+        if self.stop_time is None:
+            self.stop_time = time.monotonic()
+
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.kill_sent = True
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            self.error = str(error)
+            return
+        
+        try:
+            self.process.wait(timeout=3)
+            self.poll()
+        except ProcessLookupError:
+            self.poll()
+            return
+        except (OSError, subprocess.TimeoutExpired) as error:
+            self.error = str(error)
+            return
+        
 
     def _open_output(self, path: str | None, stack: ExitStack) -> int | BinaryIO:
         if path is None:

@@ -110,3 +110,60 @@ Run the configuration test suite from the repository root:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+
+## Process Management
+
+The `src/process.py` module implements individual process management
+using Python's standard library.
+
+### Features
+
+- Process creation using `subprocess.Popen`.
+- Command parsing using `shlex`.
+- Non-blocking process monitoring.
+- PID and exit code tracking.
+- Custom environment variables.
+- Configurable working directory and umask.
+- Standard output and error redirection or disposal.
+- Process launch error handling.
+- Configurable graceful termination signal.
+- Forced termination after a configurable timeout.
+- Process group isolation.
+- Child process cleanup.
+- Monotonic time measurement.
+
+### Process States
+
+| State | Description |
+|-------|-------------|
+| STOPPED | Process is inactive or intentionally stopped. |
+| STARTING | Process is running but has not reached starttime. |
+| RUNNING | Process has successfully started. |
+| STOPPING | A termination request has been sent. |
+| EXITED | Process terminated after a successful start. |
+| BACKOFF | Process failed to start successfully. |
+| FATAL | Startup retries have been exhausted (reserved for the supervisor). |
+
+### Design
+
+Each ManagedProcess instance manages a single child process.
+Automatic restart policies, startup retry limits and multiple
+process instances are handled by the supervisor.
+
+Process monitoring relies on periodic non-blocking polling.
+State transitions therefore depend on the monitoring frequency.
+
+Signals are sent to the process group while the managed child
+is tracked. Complete cleanup of detached descendants is not
+guaranteed.
+
+### Tests
+
+Run all tests:
+
+    python -m unittest discover -s tests -v
+
+Run process management tests:
+
+    python -m unittest discover -s tests -p "test_process.py" -v
