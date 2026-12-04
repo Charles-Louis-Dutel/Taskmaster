@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from enum import Enum, auto
 from typing import BinaryIO
 
-from config import ProgramConfig
+from src.config import ProgramConfig
 
 
 class ProcessState(Enum):
