@@ -1,0 +1,208 @@
+
+from dataclasses import dataclass
+from time import monotonic, sleep
+
+from src.config import TaskmasterConfig
+from src.process import ManagedProcess, ProcessState
+
+
+@dataclass
+class ProcessRuntime:
+    desired_running: bool = False
+    retries: int = 0
+    next_start: float | None = None
+
+
+class Supervisor:
+    def __init__(self, config: TaskmasterConfig) -> None:
+        self.config = config
+        self.processes: dict[str, list[ManagedProcess]] = {}
+        self.runtime: dict[str, ProcessRuntime] = {}
+
+        for program_name, program_data in self.config.programs.items():
+            instances: list[ManagedProcess] = []
+            for i in range(program_data.numprocs):    
+                instances.append(ManagedProcess(program_name, program_data, i))
+                self.runtime[f"{program_name}:{i}"] = ProcessRuntime()
+            self.processes[program_name] = instances
+
+    def _resolve(self, target: str) -> list[ManagedProcess]:
+        if target in self.processes:
+            return self.processes[target]
+        name, separator, index = target.rpartition(":")
+
+        if not separator or name not in self.processes:
+            raise ValueError(f"{target} is not a supervised program or instance")
+
+        try:
+            numproc = int(index)
+        except ValueError:
+            raise ValueError(f"{index} is not a valid instance index") from None
+
+        instances = self.processes[name]
+        if not 0 <= numproc < len(instances):
+            raise ValueError(f"{numproc} is not a valid index for {name}")
+        
+        return [instances[numproc]]
+
+
+    def start_all(self) -> None:
+        for program_name, program_data in self.config.programs.items():
+            if program_data.autostart:
+                self.start(program_name)
+
+
+    def start(self, target: str) -> bool:
+        processes_to_start = self._resolve(target)
+        accepted = False
+        for process in processes_to_start:
+            process.update()
+            if process.process is not None:
+                continue
+            if process.state in (ProcessState.STARTING, ProcessState.RUNNING, ProcessState.STOPPING):
+                continue
+            key = f"{process.name}:{process.index}"
+            runtime = self.runtime[key]
+            runtime.desired_running = True
+            runtime.retries = 0
+            runtime.next_start = None
+            self._launch(process, runtime)
+            accepted = True
+        return accepted
+        
+
+    def stop(self, target: str) -> bool:
+        processes_to_stop = self._resolve(target)
+        accepted = False
+
+        for process in processes_to_stop:
+            process.update()
+            key = f"{process.name}:{process.index}"
+            runtime = self.runtime[key]
+            if process.process is None and not runtime.desired_running:
+                continue
+            runtime.desired_running = False
+            runtime.retries = 0
+            runtime.next_start = None
+            if process.process is None:
+                process.state = ProcessState.STOPPED
+            elif process.state is not ProcessState.STOPPING:
+                if not process.stop():
+                    if process.process is not None:
+                        continue
+                    process.state = ProcessState.STOPPED
+            accepted = True
+        return accepted
+
+    def restart(self, target: str) -> bool:
+        processes_to_restart = self._resolve(target)
+        accepted = False
+        for process in processes_to_restart:
+            process.update()
+            key = f"{process.name}:{process.index}"
+            runtime = self.runtime[key]
+
+            if process.process is not None:
+                if process.state is not ProcessState.STOPPING:
+                    if not process.stop():
+                        if process.process is not None:
+                            continue
+
+            runtime.desired_running = True
+            runtime.retries = 0
+            runtime.next_start = None
+
+            if process.process is None:
+                self._launch(process, runtime)
+            accepted = True
+        return accepted
+
+
+    def update(self) -> None:
+        for instances in self.processes.values():
+            for process in instances:
+                process.update()
+
+                key = f"{process.name}:{process.index}"
+                runtime = self.runtime[key]
+
+                if process.state == ProcessState.RUNNING:
+                    runtime.retries = 0
+                    runtime.next_start = None
+
+                if not runtime.desired_running:
+                    continue
+
+                if process.state == ProcessState.STOPPED:
+                    self._launch(process, runtime)
+                elif process.state == ProcessState.BACKOFF:
+                    self._handle_backoff(process, runtime)
+                elif process.state == ProcessState.EXITED:
+                    self._handle_exit(process, runtime)
+
+    def shutdown(self) -> None:
+        instances = [
+            process
+            for processes in self.processes.values()
+            for process in processes
+        ]
+
+        try:
+            for name in self.processes:
+                self.stop(name)
+
+            deadline = monotonic() + max((process.config.stoptime for process in instances), default=0) + 3
+
+            while any(process.process is not None for process in instances):
+                self.update()
+                if monotonic() >= deadline:
+                    break
+                sleep(0.1)
+        finally:
+            for process in instances:
+                process.cleanup()
+
+
+    def _launch(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        runtime.next_start = None
+        process.start()
+        if process.state == ProcessState.RUNNING:
+            runtime.retries = 0
+
+
+    def _handle_backoff(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        if runtime.retries >= process.config.startretries:
+            process.state = ProcessState.FATAL
+            runtime.desired_running = False
+            runtime.next_start = None
+            return
+
+        if runtime.next_start is None:
+            runtime.next_start = monotonic() + runtime.retries + 1
+            return
+
+        if monotonic() >= runtime.next_start:
+            runtime.retries += 1
+            self._launch(process, runtime)
+
+
+    def _handle_exit(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        policy = process.config.autorestart
+        expected = process.exit_code in process.config.exitcodes
+
+        should_restart = (
+            policy == "always"
+            or (policy == "unexpected" and not expected)
+        )
+
+        if not should_restart:
+            runtime.desired_running = False
+            runtime.next_start = None
+            return
+
+        if runtime.next_start is None:
+            runtime.next_start = monotonic() + 1
+            return
+
+        if monotonic() >= runtime.next_start:
+            self._launch(process, runtime)

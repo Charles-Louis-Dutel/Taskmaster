@@ -1,7 +1,10 @@
 import argparse
 import sys
 
-from config import ConfigError, load_config
+from time import sleep
+
+from src.config import ConfigError, load_config
+from src.supervisor import Supervisor
 
 
 def main() -> int:
@@ -15,7 +18,19 @@ def main() -> int:
         print(error, file=sys.stderr)
         return 1
 
-    print(config)
+    supervisor = Supervisor(config)
+
+    try:
+        supervisor.start_all()
+
+        while True:
+            supervisor.update()
+            sleep(0.1)
+    except KeyboardInterrupt:
+        print("\nStopping Taskmaster...")
+    finally:
+        supervisor.shutdown()
+
     return 0
 
 
