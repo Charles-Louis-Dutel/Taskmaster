@@ -44,11 +44,12 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        print("\nStopping Taskmaster...")
         stop_event.set()
         if monitor_thread.is_alive():
             monitor_thread.join()
         supervisor.shutdown()
-        print("\nStopping Taskmaster...")
+
 
     return 0
 
