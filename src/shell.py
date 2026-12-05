@@ -1,6 +1,8 @@
 import cmd
 
 from collections.abc import Callable
+from threading import Lock
+from _thread import LockType
 
 from src.supervisor import Supervisor
 from src.process import ManagedProcess
@@ -10,9 +12,10 @@ class TaskmasterShell(cmd.Cmd):
     intro = "Taskmaster control shell. Type help for commands."
     prompt = "taskmaster> "
 
-    def __init__(self, supervisor: Supervisor) -> None:
+    def __init__(self, supervisor: Supervisor, lock: LockType | None = None) -> None:
         super().__init__()
         self.supervisor = supervisor
+        self.lock = lock if lock is not None else Lock()
 
 
     def do_status(self, arg: str) -> None:
@@ -21,25 +24,27 @@ class TaskmasterShell(cmd.Cmd):
         if len(args) > 1:
             print("Usage: status [target]")
             return
-        processes_list: list[ManagedProcess] = []
-        if arg:
-            try:
-                processes_list = self.supervisor._resolve(args[0])
-            except ValueError as error:
-                print(f"Error: {error}")
-                return
-        else:
-            for processes in self.supervisor.processes.values():
-                for process in processes:
-                    processes_list.append(process)
+        rows: list[tuple[str, str, int | None]] = []
+        try:
+            with self.lock:
+                processes_list: list[ManagedProcess] = []
+                if args:
+                        processes_list = self.supervisor._resolve(args[0])
+                else:
+                    for processes in self.supervisor.processes.values():
+                        for process in processes:
+                            processes_list.append(process)
 
+                for process in processes_list:
+                    rows.append((f"{process.name}:{process.index}", process.state.name, process.pid))
+        except ValueError as error:
+            print(f"Error: {error}")
+            return
+        
         print(f"{'PROGRAM':<20} {'STATE':<12} {'PID':<8}")
-        for process in processes_list:
-            instance_name = f"{process.name}:{process.index}"
-            pid = process.pid
-            if pid is None:
-                pid = "-"
-            print(f"{instance_name:<20} {process.state.name:<12} {pid:<8}")
+        for instance_name, state, pid in rows:
+            display_pid = pid if pid is not None else "-"
+            print(f"{instance_name:<20} {state:<12} {display_pid:<8}")
 
 
     def do_exit(self, arg: str) -> bool:
@@ -64,14 +69,17 @@ class TaskmasterShell(cmd.Cmd):
         if len(args) != 1:
             print(f"Usage: {action} <target>")
             return
+        result: bool
         try:
-            result = handler(args[0])
-            if result is False:
-                print(f"No {action} request accepted for {args[0]}")
-                return
-            print(f"{action.capitalize()} requested for {args[0]}")
+            with self.lock:
+                result = handler(args[0])
         except ValueError as error:
             print(f"Error: {error}")
+            return
+        if result is False:
+            print(f"No {action} request accepted for {args[0]}")
+            return
+        print(f"{action.capitalize()} requested for {args[0]}")
 
 
     def do_start(self, arg: str) -> None:

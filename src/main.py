@@ -1,10 +1,19 @@
 import argparse
 import sys
 
-from time import sleep
+from threading import Thread, Lock, Event
+from _thread import LockType
 
 from src.config import ConfigError, load_config
+from src.shell import TaskmasterShell
 from src.supervisor import Supervisor
+
+
+def monitor_loop(supervisor: Supervisor, lock: LockType, stop_event: Event, interval: float = 0.1) -> None:
+    while not stop_event.is_set():
+        with lock:
+            supervisor.update()
+        stop_event.wait(interval)
 
 
 def main() -> int:
@@ -19,17 +28,27 @@ def main() -> int:
         return 1
 
     supervisor = Supervisor(config)
+    lock = Lock()
+    stop_event = Event()
+    taskmaster_shell = TaskmasterShell(supervisor, lock)
+    monitor_thread = Thread(
+        target=monitor_loop,
+        args=(supervisor, lock, stop_event),
+        name="taskmaster-monitor"
+    )
 
     try:
         supervisor.start_all()
-
-        while True:
-            supervisor.update()
-            sleep(0.1)
+        monitor_thread.start()
+        taskmaster_shell.cmdloop()
     except KeyboardInterrupt:
-        print("\nStopping Taskmaster...")
+        pass
     finally:
+        stop_event.set()
+        if monitor_thread.is_alive():
+            monitor_thread.join()
         supervisor.shutdown()
+        print("\nStopping Taskmaster...")
 
     return 0
 

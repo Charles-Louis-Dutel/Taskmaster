@@ -218,5 +218,35 @@ class TestTaskmasterShell(unittest.TestCase):
         self.assertIs(result, False)
 
 
+    def test_actions_hold_lock(self):
+        lock_states = []
+
+        def handler(target):
+            lock_states.append(self.shell.lock.locked())
+            return True
+
+        for action in ("start", "stop", "restart"):
+            getattr(self.supervisor, action).side_effect = handler
+            self.execute(f"{action} nginx")
+
+        self.assertEqual(lock_states, [True, True, True])
+        self.assertFalse(self.shell.lock.locked())
+
+    def test_status_holds_lock(self):
+        original_resolve = self.supervisor._resolve.side_effect
+        lock_states = []
+
+        def resolve(target):
+            lock_states.append(self.shell.lock.locked())
+            return original_resolve(target)
+
+        self.supervisor._resolve.side_effect = resolve
+
+        self.execute("status nginx")
+
+        self.assertEqual(lock_states, [True])
+        self.assertFalse(self.shell.lock.locked())
+
+
 if __name__ == "__main__":
     unittest.main()
