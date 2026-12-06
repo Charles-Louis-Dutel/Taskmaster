@@ -1,11 +1,11 @@
 
 import io
 import unittest
-
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from src.config import ConfigError
 from src.process import ProcessState
 from src.shell import TaskmasterShell
 
@@ -247,6 +247,81 @@ class TestTaskmasterShell(unittest.TestCase):
         self.assertEqual(lock_states, [True])
         self.assertFalse(self.shell.lock.locked())
 
+
+class TestShellReload(unittest.TestCase):
+    def setUp(self) -> None:
+        self.supervisor = Mock()
+        self.callback = Mock()
+
+        self.shell = TaskmasterShell(
+            self.supervisor,
+            reload_callback=self.callback,
+        )
+
+    def execute_reload(self, arg=""):
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            self.shell.do_reload(arg)
+
+        return output.getvalue()
+
+    def test_reload_calls_callback(self):
+        output = self.execute_reload()
+
+        self.callback.assert_called_once_with()
+        self.assertIn(
+            "Configuration reloaded successfully.",
+            output,
+        )
+
+    def test_reload_accepts_whitespace(self):
+        self.execute_reload("   ")
+
+        self.callback.assert_called_once_with()
+
+    def test_reload_rejects_arguments(self):
+        output = self.execute_reload("worker")
+
+        self.callback.assert_not_called()
+        self.assertIn("Usage: reload", output)
+
+    def test_reload_without_callback(self):
+        self.shell.reload_callback = None
+
+        output = self.execute_reload()
+
+        self.assertIn("Error: Reload unavailable", output)
+
+    def test_reload_handles_config_error(self):
+        self.callback.side_effect = ConfigError(
+            "Invalid configuration"
+        )
+
+        output = self.execute_reload()
+
+        self.callback.assert_called_once_with()
+        self.assertIn("Error: Invalid configuration", output)
+        self.assertNotIn("successfully", output)
+
+    def test_reload_propagates_unexpected_error(self):
+        self.callback.side_effect = RuntimeError(
+            "Unexpected failure"
+        )
+
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                self.shell.do_reload("")
+
+    def test_reload_does_not_acquire_shell_lock(self):
+        def callback():
+            self.assertFalse(self.shell.lock.locked())
+
+        self.callback.side_effect = callback
+
+        self.execute_reload()
+
+        self.callback.assert_called_once_with()
 
 if __name__ == "__main__":
     unittest.main()

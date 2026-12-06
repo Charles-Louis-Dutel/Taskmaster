@@ -1,9 +1,14 @@
-
+import tempfile
 import unittest
+from pathlib import Path
+from threading import Lock
+from unittest.mock import ANY, Mock, patch
+from functools import partial
+from os.path import abspath
 
-from unittest.mock import patch, Mock
-
-from src.main import main
+from src.config import ConfigError, load_config
+from src.main import main, reload_config
+from src.supervisor import Supervisor
 
 
 class TestMain(unittest.TestCase):
@@ -59,6 +64,7 @@ class TestMain(unittest.TestCase):
         self.TaskmasterShell.assert_called_once_with(
             self.supervisor,
             self.lock,
+            ANY,
         )
 
     def test_monitor_receives_shared_objects(self):
@@ -137,6 +143,180 @@ class TestMain(unittest.TestCase):
         self.thread.join.assert_not_called()
         self.supervisor.shutdown.assert_called_once()
 
+    def test_shell_receives_reload_callback(self):
+        main()
+
+        callback = self.TaskmasterShell.call_args.args[2]
+
+        self.assertIsInstance(callback, partial)
+        self.assertIs(callback.func, reload_config)
+
+        self.assertEqual(
+            callback.args,
+            (
+                self.Supervisor.return_value,
+                self.Lock.return_value,
+                abspath("config/example.yaml"),
+            ),
+        )
+
+
+class TestReloadConfig(unittest.TestCase):
+    def setUp(self) -> None:
+        self.supervisor = Mock()
+        self.lock = Lock()
+        self.config_path = "/tmp/taskmaster.yaml"
+
+    def test_reload_loads_correct_path(self):
+        with patch("src.main.load_config") as load:
+            reload_config(
+                self.supervisor,
+                self.lock,
+                self.config_path,
+            )
+
+            load.assert_called_once_with(self.config_path)
+
+            self.supervisor.apply_config.assert_called_once_with(
+                load.return_value
+            )
+
+    def test_reload_loads_config_without_lock(self):
+        def load(path):
+            self.assertFalse(self.lock.locked())
+            return Mock()
+
+        with patch("src.main.load_config", side_effect=load):
+            reload_config(
+                self.supervisor,
+                self.lock,
+                self.config_path,
+            )
+
+    def test_reload_applies_config_with_lock(self):
+        def apply(config):
+            self.assertTrue(self.lock.locked())
+
+        self.supervisor.apply_config.side_effect = apply
+
+        with patch("src.main.load_config"):
+            reload_config(
+                self.supervisor,
+                self.lock,
+                self.config_path,
+            )
+
+        self.assertFalse(self.lock.locked())
+
+    def test_invalid_config_is_not_applied(self):
+        with patch(
+            "src.main.load_config",
+            side_effect=ConfigError("Invalid configuration"),
+        ):
+            with self.assertRaises(ConfigError):
+                reload_config(
+                    self.supervisor,
+                    self.lock,
+                    self.config_path,
+                )
+
+        self.supervisor.apply_config.assert_not_called()
+        self.assertFalse(self.lock.locked())
+
+    def test_lock_released_after_apply_error(self):
+        self.supervisor.apply_config.side_effect = RuntimeError(
+            "Unexpected failure"
+        )
+
+        with patch("src.main.load_config"):
+            with self.assertRaises(RuntimeError):
+                reload_config(
+                    self.supervisor,
+                    self.lock,
+                    self.config_path,
+                )
+
+        self.assertFalse(self.lock.locked())
+
+    def test_reload_real_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+
+            path.write_text(
+                "programs:\n"
+                "  worker:\n"
+                "    cmd: '/bin/sleep 600'\n"
+                "    autostart: false\n"
+            )
+
+            supervisor = Supervisor(load_config(str(path)))
+            self.addCleanup(supervisor.shutdown)
+
+            old_process = supervisor.processes["worker"][0]
+
+            path.write_text(
+                "programs:\n"
+                "  worker:\n"
+                "    cmd: '/bin/sleep 600'\n"
+                "    autostart: false\n"
+                "    numprocs: 2\n"
+            )
+
+            reload_config(supervisor, self.lock, str(path))
+
+            self.assertEqual(
+                len(supervisor.processes["worker"]), 2
+            )
+
+            self.assertIs(
+                supervisor.processes["worker"][0],
+                old_process,
+            )
+
+    def test_invalid_file_preserves_active_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+
+            path.write_text(
+                "programs:\n"
+                "  worker:\n"
+                "    cmd: '/bin/sleep 600'\n"
+                "    autostart: false\n"
+            )
+
+            config = load_config(str(path))
+            supervisor = Supervisor(config)
+
+            self.addCleanup(supervisor.shutdown)
+
+            process = supervisor.processes["worker"][0]
+            runtime = supervisor.runtime["worker:0"]
+
+            path.write_text("programs: [")
+
+            with self.assertRaises(ConfigError):
+                reload_config(
+                    supervisor, self.lock, str(path)
+                )
+
+            self.assertIs(supervisor.config, config)
+            self.assertIs(
+                supervisor.processes["worker"][0], process
+            )
+            self.assertIs(
+                supervisor.runtime["worker:0"], runtime
+            )
+
+    def test_missing_file_preserves_active_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "missing.yaml"
+
+            with self.assertRaises(ConfigError):
+                reload_config(
+                    self.supervisor, self.lock, str(path)
+                )
+
+            self.supervisor.apply_config.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

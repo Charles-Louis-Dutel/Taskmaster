@@ -1,21 +1,23 @@
 import cmd
-
+from _thread import LockType
 from collections.abc import Callable
 from threading import Lock
-from _thread import LockType
 
-from src.supervisor import Supervisor
+from src.config import ConfigError
 from src.process import ManagedProcess
+from src.supervisor import Supervisor
 
 
 class TaskmasterShell(cmd.Cmd):
     intro = "Taskmaster control shell. Type help for commands."
     prompt = "taskmaster> "
 
-    def __init__(self, supervisor: Supervisor, lock: LockType | None = None) -> None:
+    def __init__(self, supervisor: Supervisor, lock: LockType | None = None,
+            reload_callback: Callable[[], None] | None = None) -> None:
         super().__init__()
         self.supervisor = supervisor
         self.lock = lock if lock is not None else Lock()
+        self.reload_callback = reload_callback
 
 
     def do_status(self, arg: str) -> None:
@@ -99,3 +101,20 @@ class TaskmasterShell(cmd.Cmd):
 
     def default(self, line: str) -> None:
         print(f"Error: Unknown command: {line}")
+
+
+    def do_reload(self, arg: str) -> None:
+        """Reload the Taskmaster configuration"""
+        if arg.strip():
+            print("Usage: reload")
+            return
+        if self.reload_callback is None:
+            print("Error: Reload unavailable")
+            return
+        try:
+            self.reload_callback()
+        except ConfigError as error:
+            print(f"Error: {error}")
+            return
+        print("Configuration reloaded successfully.")
+       

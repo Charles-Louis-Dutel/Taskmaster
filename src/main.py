@@ -1,8 +1,9 @@
 import argparse
 import sys
-
-from threading import Thread, Lock, Event
 from _thread import LockType
+from functools import partial
+from os.path import abspath
+from threading import Event, Lock, Thread
 
 from src.config import ConfigError, load_config
 from src.shell import TaskmasterShell
@@ -16,21 +17,29 @@ def monitor_loop(supervisor: Supervisor, lock: LockType, stop_event: Event, inte
         stop_event.wait(interval)
 
 
+def reload_config(supervisor: Supervisor, lock: LockType, config_path: str) -> None:
+    new_config = load_config(config_path)
+    with lock:
+        supervisor.apply_config(new_config)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="Taskmaster", description="Taskmaster: Process supervisor")
     parser.add_argument("config", help="Path to the configuration file")
     args = parser.parse_args()
+    config_path = abspath(args.config)
 
     try:
-        config = load_config(args.config)
+        config = load_config(config_path)
     except ConfigError as error:
         print(error, file=sys.stderr)
         return 1
 
     supervisor = Supervisor(config)
     lock = Lock()
+    reload_callback = partial(reload_config, supervisor, lock, config_path)
     stop_event = Event()
-    taskmaster_shell = TaskmasterShell(supervisor, lock)
+    taskmaster_shell = TaskmasterShell(supervisor, lock, reload_callback)
     monitor_thread = Thread(
         target=monitor_loop,
         args=(supervisor, lock, stop_event),
