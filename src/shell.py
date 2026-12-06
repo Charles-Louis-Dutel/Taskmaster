@@ -1,21 +1,46 @@
 import cmd
-
+from _thread import LockType
 from collections.abc import Callable
 from threading import Lock
-from _thread import LockType
 
-from src.supervisor import Supervisor
+from src.config import ConfigError
 from src.process import ManagedProcess
+from src.signal import SignalState
+from src.supervisor import Supervisor
 
 
 class TaskmasterShell(cmd.Cmd):
     intro = "Taskmaster control shell. Type help for commands."
     prompt = "taskmaster> "
 
-    def __init__(self, supervisor: Supervisor, lock: LockType | None = None) -> None:
+    def __init__(self, supervisor: Supervisor, lock: LockType | None = None,
+            reload_callback: Callable[[], None] | None = None,
+            signal_state: SignalState | None = None) -> None:
         super().__init__()
         self.supervisor = supervisor
         self.lock = lock if lock is not None else Lock()
+        self.reload_callback = reload_callback
+        self.signal_state = signal_state
+
+
+    def onecmd(self, line: str) -> bool:
+        if self.signal_state is None:
+            return super().onecmd(line)
+
+        self.signal_state.command_running = True
+
+        try:
+            if self.signal_state.shutdown_requested:
+                return True
+            return super().onecmd(line)
+        finally:
+            self.signal_state.command_running = False
+
+
+    def postcmd(self, stop: bool, line: str) -> bool:
+        if (self.signal_state is not None and self.signal_state.shutdown_requested):
+            return True
+        return stop    
 
 
     def do_status(self, arg: str) -> None:
@@ -99,3 +124,20 @@ class TaskmasterShell(cmd.Cmd):
 
     def default(self, line: str) -> None:
         print(f"Error: Unknown command: {line}")
+
+
+    def do_reload(self, arg: str) -> None:
+        """Reload the Taskmaster configuration"""
+        if arg.strip():
+            print("Usage: reload")
+            return
+        if self.reload_callback is None:
+            print("Error: Reload unavailable")
+            return
+        try:
+            self.reload_callback()
+        except ConfigError as error:
+            print(f"Error: {error}")
+            return
+        print("Configuration reloaded successfully.")
+       

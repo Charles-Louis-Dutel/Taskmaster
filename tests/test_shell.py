@@ -1,13 +1,15 @@
 
 import io
+import signal
 import unittest
-
 from contextlib import redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from src.config import ConfigError
 from src.process import ProcessState
 from src.shell import TaskmasterShell
+from src.signal import SignalState, handle_sigterm
 
 
 class TestTaskmasterShell(unittest.TestCase):
@@ -247,6 +249,171 @@ class TestTaskmasterShell(unittest.TestCase):
         self.assertEqual(lock_states, [True])
         self.assertFalse(self.shell.lock.locked())
 
+
+class TestShellReload(unittest.TestCase):
+    def setUp(self) -> None:
+        self.supervisor = Mock()
+        self.callback = Mock()
+
+        self.shell = TaskmasterShell(
+            self.supervisor,
+            reload_callback=self.callback,
+        )
+
+    def execute_reload(self, arg=""):
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            self.shell.do_reload(arg)
+
+        return output.getvalue()
+
+    def test_reload_calls_callback(self):
+        output = self.execute_reload()
+
+        self.callback.assert_called_once_with()
+        self.assertIn(
+            "Configuration reloaded successfully.",
+            output,
+        )
+
+    def test_reload_accepts_whitespace(self):
+        self.execute_reload("   ")
+
+        self.callback.assert_called_once_with()
+
+    def test_reload_rejects_arguments(self):
+        output = self.execute_reload("worker")
+
+        self.callback.assert_not_called()
+        self.assertIn("Usage: reload", output)
+
+    def test_reload_without_callback(self):
+        self.shell.reload_callback = None
+
+        output = self.execute_reload()
+
+        self.assertIn("Error: Reload unavailable", output)
+
+    def test_reload_handles_config_error(self):
+        self.callback.side_effect = ConfigError(
+            "Invalid configuration"
+        )
+
+        output = self.execute_reload()
+
+        self.callback.assert_called_once_with()
+        self.assertIn("Error: Invalid configuration", output)
+        self.assertNotIn("successfully", output)
+
+    def test_reload_propagates_unexpected_error(self):
+        self.callback.side_effect = RuntimeError(
+            "Unexpected failure"
+        )
+
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                self.shell.do_reload("")
+
+    def test_reload_does_not_acquire_shell_lock(self):
+        def callback():
+            self.assertFalse(self.shell.lock.locked())
+
+        self.callback.side_effect = callback
+
+        self.execute_reload()
+
+        self.callback.assert_called_once_with()
+
+
+class TestShellSignalHandling(unittest.TestCase):
+    def setUp(self):
+        self.supervisor = Mock()
+        self.state = SignalState()
+        self.state.shell_active = True
+
+        self.shell = TaskmasterShell(
+            self.supervisor,
+            signal_state=self.state,
+        )
+
+    def test_command_running_during_execution(self):
+        def command(arg):
+            self.assertTrue(self.state.command_running)
+
+        with patch.object(
+            self.shell, "do_status", side_effect=command
+        ):
+            self.shell.onecmd("status")
+
+        self.assertFalse(self.state.command_running)
+
+    def test_command_running_reset_after_exception(self):
+        with patch.object(
+            self.shell,
+            "do_status",
+            side_effect=RuntimeError("Failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.shell.onecmd("status")
+
+        self.assertFalse(self.state.command_running)
+
+    def test_shutdown_skips_new_command(self):
+        self.state.shutdown_requested = True
+
+        with patch.object(self.shell, "do_status") as status:
+            result = self.shell.onecmd("status")
+
+        status.assert_not_called()
+        self.assertTrue(result)
+        self.assertFalse(self.state.command_running)
+
+    def test_sigterm_during_command_is_deferred(self):
+        completed = []
+
+        def command(arg):
+            handle_sigterm(
+                self.state, signal.SIGTERM, None
+            )
+
+            completed.append(True)
+
+        with patch.object(
+            self.shell, "do_status", side_effect=command
+        ):
+            result = self.shell.onecmd("status")
+
+        self.assertEqual(completed, [True])
+        self.assertTrue(self.state.shutdown_requested)
+        self.assertFalse(self.state.command_running)
+
+        self.assertTrue(
+            self.shell.postcmd(result, "status")
+        )
+
+    def test_postcmd_stops_on_shutdown(self):
+        self.state.shutdown_requested = True
+
+        self.assertTrue(
+            self.shell.postcmd(False, "status")
+        )
+
+    def test_postcmd_preserves_false(self):
+        self.assertFalse(
+            self.shell.postcmd(False, "status")
+        )
+
+    def test_postcmd_preserves_true(self):
+        self.assertTrue(
+            self.shell.postcmd(True, "exit")
+        )
+
+    def test_shell_without_signal_state(self):
+        shell = TaskmasterShell(self.supervisor)
+
+        self.assertTrue(shell.onecmd("exit"))
+        self.assertFalse(shell.postcmd(False, "status"))
 
 if __name__ == "__main__":
     unittest.main()
