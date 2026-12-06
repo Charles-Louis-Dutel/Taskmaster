@@ -1,8 +1,8 @@
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic, sleep
 
-from src.config import TaskmasterConfig
+from src.config import ProgramConfig, TaskmasterConfig
 from src.process import ManagedProcess, ProcessState
 
 
@@ -21,11 +21,7 @@ class Supervisor:
         self.retiring: list[ManagedProcess] = []
 
         for program_name, program_data in self.config.programs.items():
-            instances: list[ManagedProcess] = []
-            for i in range(program_data.numprocs):    
-                instances.append(ManagedProcess(program_name, program_data, i))
-                self.runtime[f"{program_name}:{i}"] = ProcessRuntime()
-            self.processes[program_name] = instances
+            self._add_program(program_name, program_data)
 
     def _resolve(self, target: str) -> list[ManagedProcess]:
         if target in self.processes:
@@ -47,6 +43,8 @@ class Supervisor:
         return [instances[numproc]]
 
     def _launch(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        if self._has_retiring_process(process.name):
+            return
         runtime.next_start = None
         process.start()
         if process.state == ProcessState.RUNNING:
@@ -54,6 +52,8 @@ class Supervisor:
     
     
     def _handle_backoff(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        if self._has_retiring_process(process.name):
+            return
         if runtime.retries >= process.config.startretries:
             process.state = ProcessState.FATAL
             runtime.desired_running = False
@@ -122,6 +122,10 @@ class Supervisor:
             self.retiring.append(process)
 
 
+    def _has_retiring_process(self, name: str) -> bool:
+        return any(retired.name == name and retired.process is not None for retired in self.retiring) 
+
+
     def _update_retiring(self) -> None:
         remaining: list[ManagedProcess] = []
         for process in self.retiring:
@@ -134,6 +138,44 @@ class Supervisor:
                 remaining.append(process)
         self.retiring = remaining
 
+
+    def _create_instance(self, name: str, config: ProgramConfig, index: int,
+        desired_running: bool = False) -> ManagedProcess:
+        new_instance = ManagedProcess(name, config, index)
+        key = f"{name}:{index}"
+        runtime = ProcessRuntime(desired_running=desired_running)
+        self.runtime[key] = runtime
+        return new_instance
+
+
+    def _add_program(self, name: str, config: ProgramConfig, desired_running: bool = False) -> None:
+        instances: list[ManagedProcess] = []
+        for i in range(config.numprocs):
+            instances.append(self._create_instance(name, config, i, desired_running))
+        self.processes[name] = instances
+
+
+    def _remove_program(self, name: str) -> None:
+        for instance in self.processes[name]:
+            self._retire_process(instance)
+        del self.processes[name]
+
+
+    def _resize_program(self, name: str, config: ProgramConfig) -> None:
+        instances = self.processes[name]
+        old_count = len(instances)
+        new_count = config.numprocs
+
+        if old_count < new_count:
+            for i in range(old_count, new_count):
+                instances.append(self._create_instance(name, config, i, config.autostart))
+        else:
+            for instance in instances[new_count:]:
+                self._retire_process(instance)
+            del instances[new_count:]
+        for instance in instances:
+            instance.config = config
+                
 
     def start_all(self) -> None:
         for program_name, program_data in self.config.programs.items():
@@ -155,6 +197,7 @@ class Supervisor:
             runtime.desired_running = True
             runtime.retries = 0
             runtime.next_start = None
+            process.state = ProcessState.STOPPED
             self._launch(process, runtime)
             accepted = True
         return accepted
@@ -202,6 +245,7 @@ class Supervisor:
             runtime.next_start = None
 
             if process.process is None:
+                process.state = ProcessState.STOPPED
                 self._launch(process, runtime)
             accepted = True
         return accepted
@@ -252,3 +296,32 @@ class Supervisor:
         finally:
             for process in instances:
                 process.cleanup()
+
+    def apply_config(self, new_config: TaskmasterConfig) -> None:
+        added, removed, modified, _ = self._diff_config(new_config)
+        for name in removed:
+            self._remove_program(name)
+
+        for name in modified:
+            old_program = self.config.programs[name]
+            new_program = new_config.programs[name]
+
+            resized_config = replace(old_program, numprocs=new_program.numprocs)
+
+            if resized_config == new_program:
+                self._resize_program(name, new_program)
+            else:
+                desired_states: dict[int, bool] = {}
+                for instance in self.processes[name]:
+                    key = f"{instance.name}:{instance.index}"
+                    desired_states[instance.index] = self.runtime[key].desired_running
+                self._remove_program(name)
+                self._add_program(name, new_program)
+                for instance in self.processes[name]:
+                    key = f"{instance.name}:{instance.index}"
+                    self.runtime[key].desired_running = desired_states.get(instance.index, new_program.autostart)
+
+        for name in added:
+            self._add_program(name, new_config.programs[name], new_config.programs[name].autostart)
+
+        self.config = new_config
