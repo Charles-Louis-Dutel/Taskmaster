@@ -5,6 +5,7 @@ from threading import Lock
 
 from src.config import ConfigError
 from src.process import ManagedProcess
+from src.signal import SignalState
 from src.supervisor import Supervisor
 
 
@@ -13,11 +14,33 @@ class TaskmasterShell(cmd.Cmd):
     prompt = "taskmaster> "
 
     def __init__(self, supervisor: Supervisor, lock: LockType | None = None,
-            reload_callback: Callable[[], None] | None = None) -> None:
+            reload_callback: Callable[[], None] | None = None,
+            signal_state: SignalState | None = None) -> None:
         super().__init__()
         self.supervisor = supervisor
         self.lock = lock if lock is not None else Lock()
         self.reload_callback = reload_callback
+        self.signal_state = signal_state
+
+
+    def onecmd(self, line: str) -> bool:
+        if self.signal_state is None:
+            return super().onecmd(line)
+
+        self.signal_state.command_running = True
+
+        try:
+            if self.signal_state.shutdown_requested:
+                return True
+            return super().onecmd(line)
+        finally:
+            self.signal_state.command_running = False
+
+
+    def postcmd(self, stop: bool, line: str) -> bool:
+        if (self.signal_state is not None and self.signal_state.shutdown_requested):
+            return True
+        return stop    
 
 
     def do_status(self, arg: str) -> None:
