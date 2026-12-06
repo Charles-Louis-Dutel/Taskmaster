@@ -45,6 +45,68 @@ class Supervisor:
         
         return [instances[numproc]]
 
+    def _launch(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+            runtime.next_start = None
+            process.start()
+            if process.state == ProcessState.RUNNING:
+                runtime.retries = 0
+    
+    
+    def _handle_backoff(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        if runtime.retries >= process.config.startretries:
+            process.state = ProcessState.FATAL
+            runtime.desired_running = False
+            runtime.next_start = None
+            return
+
+        if runtime.next_start is None:
+            runtime.next_start = monotonic() + runtime.retries + 1
+            return
+
+        if monotonic() >= runtime.next_start:
+            runtime.retries += 1
+            self._launch(process, runtime)
+
+
+    def _handle_exit(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
+        policy = process.config.autorestart
+        expected = process.exit_code in process.config.exitcodes
+
+        should_restart = (
+            policy == "always"
+            or (policy == "unexpected" and not expected)
+        )
+
+        if not should_restart:
+            runtime.desired_running = False
+            runtime.next_start = None
+            return
+
+        if runtime.next_start is None:
+            runtime.next_start = monotonic() + 1
+            return
+
+        if monotonic() >= runtime.next_start:
+            self._launch(process, runtime)
+
+    def _diff_config(self, new_config: TaskmasterConfig) -> tuple[set[str], set[str], set[str], set[str]]:
+        old_names = set(self.config.programs)
+        new_names = set(new_config.programs)
+
+        added = new_names - old_names
+        removed = old_names - new_names
+        common = old_names & new_names
+
+        modified: set[str] = set()
+        unchanged: set[str] = set()
+
+        for name in common:
+            if self.config.programs[name] == new_config.programs[name]:
+                unchanged.add(name)
+            else:
+                modified.add(name)
+        return added, removed, modified, unchanged
+
 
     def start_all(self) -> None:
         for program_name, program_data in self.config.programs.items():
@@ -161,48 +223,3 @@ class Supervisor:
         finally:
             for process in instances:
                 process.cleanup()
-
-
-    def _launch(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
-        runtime.next_start = None
-        process.start()
-        if process.state == ProcessState.RUNNING:
-            runtime.retries = 0
-
-
-    def _handle_backoff(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
-        if runtime.retries >= process.config.startretries:
-            process.state = ProcessState.FATAL
-            runtime.desired_running = False
-            runtime.next_start = None
-            return
-
-        if runtime.next_start is None:
-            runtime.next_start = monotonic() + runtime.retries + 1
-            return
-
-        if monotonic() >= runtime.next_start:
-            runtime.retries += 1
-            self._launch(process, runtime)
-
-
-    def _handle_exit(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
-        policy = process.config.autorestart
-        expected = process.exit_code in process.config.exitcodes
-
-        should_restart = (
-            policy == "always"
-            or (policy == "unexpected" and not expected)
-        )
-
-        if not should_restart:
-            runtime.desired_running = False
-            runtime.next_start = None
-            return
-
-        if runtime.next_start is None:
-            runtime.next_start = monotonic() + 1
-            return
-
-        if monotonic() >= runtime.next_start:
-            self._launch(process, runtime)
