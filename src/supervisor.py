@@ -18,6 +18,7 @@ class Supervisor:
         self.config = config
         self.processes: dict[str, list[ManagedProcess]] = {}
         self.runtime: dict[str, ProcessRuntime] = {}
+        self.retiring: list[ManagedProcess] = []
 
         for program_name, program_data in self.config.programs.items():
             instances: list[ManagedProcess] = []
@@ -46,10 +47,10 @@ class Supervisor:
         return [instances[numproc]]
 
     def _launch(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
-            runtime.next_start = None
-            process.start()
-            if process.state == ProcessState.RUNNING:
-                runtime.retries = 0
+        runtime.next_start = None
+        process.start()
+        if process.state == ProcessState.RUNNING:
+            runtime.retries = 0
     
     
     def _handle_backoff(self, process: ManagedProcess, runtime: ProcessRuntime) -> None:
@@ -106,6 +107,32 @@ class Supervisor:
             else:
                 modified.add(name)
         return added, removed, modified, unchanged
+
+
+    def _retire_process(self, process: ManagedProcess) -> None:
+        process.update()
+        key = f"{process.name}:{process.index}"
+        del self.runtime[key]
+        if process.process is None:
+            process.state = ProcessState.STOPPED
+            return
+        if process.state is not ProcessState.STOPPING:
+            process.stop()
+        if process.process is not None:
+            self.retiring.append(process)
+
+
+    def _update_retiring(self) -> None:
+        remaining: list[ManagedProcess] = []
+        for process in self.retiring:
+            process.update()
+            if process.process is None:
+                continue
+            if process.state is not ProcessState.STOPPING:
+                process.stop()
+            if process.process is not None:
+                remaining.append(process)
+        self.retiring = remaining
 
 
     def start_all(self) -> None:
@@ -201,6 +228,7 @@ class Supervisor:
                     self._handle_backoff(process, runtime)
                 elif process.state == ProcessState.EXITED:
                     self._handle_exit(process, runtime)
+        self._update_retiring()
 
     def shutdown(self) -> None:
         instances = [
@@ -208,6 +236,7 @@ class Supervisor:
             for processes in self.processes.values()
             for process in processes
         ]
+        instances.extend(self.retiring)
 
         try:
             for name in self.processes:
