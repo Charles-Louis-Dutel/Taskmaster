@@ -17,3 +17,6 @@ venv/
 # IDE
 .vscode/
 .idea/
+
+# LOGS
+logs/
