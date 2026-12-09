@@ -1,4 +1,5 @@
 import cmd
+import logging
 from _thread import LockType
 from collections.abc import Callable
 from threading import Lock
@@ -8,6 +9,7 @@ from src.process import ManagedProcess
 from src.signal import SignalState
 from src.supervisor import Supervisor
 
+logger = logging.getLogger(__name__)
 
 class TaskmasterShell(cmd.Cmd):
     intro = "Taskmaster control shell. Type help for commands."
@@ -77,11 +79,13 @@ class TaskmasterShell(cmd.Cmd):
         if arg.strip():
             print("Usage: exit")
             return False
+        logger.info("Taskmaster shutdown requested from shell")
         return True
 
 
     def do_EOF(self, arg: str) -> bool:
         """Exit the supervisor shell"""
+        logger.debug("EOF received in control shell")
         return self.do_exit(arg)
 
 
@@ -94,15 +98,19 @@ class TaskmasterShell(cmd.Cmd):
         if len(args) != 1:
             print(f"Usage: {action} <target>")
             return
+        logger.info("Shell command: %s %s", action, args[0])
         result: bool
         try:
             with self.lock:
                 result = handler(args[0])
         except ValueError as error:
             print(f"Error: {error}")
+            logger.warning("Shell command failed: %s %s: %s", action, args[0],
+                error)
             return
         if result is False:
             print(f"No {action} request accepted for {args[0]}")
+            logger.warning("Shell command not accepted: %s %s", action, args[0])
             return
         print(f"{action.capitalize()} requested for {args[0]}")
 
@@ -124,6 +132,7 @@ class TaskmasterShell(cmd.Cmd):
 
     def default(self, line: str) -> None:
         print(f"Error: Unknown command: {line}")
+        logger.debug("Unknown shell command: %s", line)
 
 
     def do_reload(self, arg: str) -> None:
@@ -131,8 +140,10 @@ class TaskmasterShell(cmd.Cmd):
         if arg.strip():
             print("Usage: reload")
             return
+        logger.info("Configuration reload requested from shell")
         if self.reload_callback is None:
             print("Error: Reload unavailable")
+            logger.warning("Configuration reload unavailable")
             return
         try:
             self.reload_callback()

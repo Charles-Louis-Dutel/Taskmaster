@@ -1,10 +1,11 @@
-
+import logging
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
 
 from src.config import ProgramConfig, TaskmasterConfig
 from src.process import ManagedProcess, ProcessState
 
+logger = logging.getLogger(__name__)
 
 @dataclass
 class ProcessRuntime:
@@ -58,14 +59,21 @@ class Supervisor:
             process.state = ProcessState.FATAL
             runtime.desired_running = False
             runtime.next_start = None
+            logger.error("%s entered FATAL state after %d restart attempts (max=%d)",
+                process.identifier, runtime.retries, process.config.startretries)
             return
 
         if runtime.next_start is None:
-            runtime.next_start = monotonic() + runtime.retries + 1
+            delay = runtime.retries + 1
+            runtime.next_start = monotonic() + delay
+            logger.warning("%s startup retry scheduled in %ds (attempt=%d/%d)",
+                process.identifier, delay, runtime.retries + 1, process.config.startretries)
             return
 
         if monotonic() >= runtime.next_start:
             runtime.retries += 1
+            logger.info("%s retrying startup (attempt=%d/%d)", process.identifier,
+                runtime.retries, process.config.startretries)
             self._launch(process, runtime)
 
 
@@ -77,17 +85,29 @@ class Supervisor:
             policy == "always"
             or (policy == "unexpected" and not expected)
         )
+        if runtime.next_start is None:
+            if expected:
+                logger.info("%s exited as expected (code=%s)", process.identifier,
+                    process.exit_code)
+            else:
+                logger.warning("%s exited unexpectedly (code=%s)", process.identifier,
+                    process.exit_code)
 
         if not should_restart:
             runtime.desired_running = False
             runtime.next_start = None
+            logger.info("%s will not restart (autorestart=%s)", process.identifier,
+                policy)
             return
 
         if runtime.next_start is None:
             runtime.next_start = monotonic() + 1
+            logger.info("%s automatic restart scheduled in 1s (autorestart=%s)",
+                process.identifier, policy)
             return
 
-        if monotonic() >= runtime.next_start:
+        if monotonic() >= runtime.next_start and not self._has_retiring_process(process.name):
+            logger.info("%s attempting automatic restart", process.identifier)
             self._launch(process, runtime)
 
     def _diff_config(self, new_config: TaskmasterConfig) -> tuple[set[str], set[str], set[str], set[str]]:
@@ -113,6 +133,7 @@ class Supervisor:
         process.update()
         key = f"{process.name}:{process.index}"
         del self.runtime[key]
+        logger.info("%s retired from supervision", process.identifier)
         if process.process is None:
             process.state = ProcessState.STOPPED
             return
@@ -165,6 +186,8 @@ class Supervisor:
         instances = self.processes[name]
         old_count = len(instances)
         new_count = config.numprocs
+        logger.info("Program '%s' resizing from %d to %d instances",
+            name, old_count, new_count)
 
         if old_count < new_count:
             for i in range(old_count, new_count):
@@ -178,6 +201,7 @@ class Supervisor:
                 
 
     def start_all(self) -> None:
+        logger.info("Starting autostart programs")
         for program_name, program_data in self.config.programs.items():
             if program_data.autostart:
                 self.start(program_name)
@@ -198,6 +222,7 @@ class Supervisor:
             runtime.retries = 0
             runtime.next_start = None
             process.state = ProcessState.STOPPED
+            logger.info("%s start requested", process.identifier)
             self._launch(process, runtime)
             accepted = True
         return accepted
@@ -216,6 +241,7 @@ class Supervisor:
             runtime.desired_running = False
             runtime.retries = 0
             runtime.next_start = None
+            logger.info("%s stop requested", process.identifier)
             if process.process is None:
                 process.state = ProcessState.STOPPED
             elif process.state is not ProcessState.STOPPING:
@@ -243,6 +269,7 @@ class Supervisor:
             runtime.desired_running = True
             runtime.retries = 0
             runtime.next_start = None
+            logger.info("%s restart requested", process.identifier)
 
             if process.process is None:
                 process.state = ProcessState.STOPPED
@@ -275,6 +302,7 @@ class Supervisor:
         self._update_retiring()
 
     def shutdown(self) -> None:
+        logger.info("Supervisor shutting down")
         instances = [
             process
             for processes in self.processes.values()
@@ -296,10 +324,14 @@ class Supervisor:
         finally:
             for process in instances:
                 process.cleanup()
+        logger.info("Supervisor shutdown procedure completed")
 
     def apply_config(self, new_config: TaskmasterConfig) -> None:
-        added, removed, modified, _ = self._diff_config(new_config)
+        added, removed, modified, unchanged = self._diff_config(new_config)
+        logger.info("Applying configuration changes (added=%d, removed=%d, modified=%d, unchanged=%d)",
+            len(added), len(removed), len(modified), len(unchanged))
         for name in removed:
+            logger.info("Program '%s' removed from configuration", name)
             self._remove_program(name)
 
         for name in modified:
@@ -311,6 +343,7 @@ class Supervisor:
             if resized_config == new_program:
                 self._resize_program(name, new_program)
             else:
+                logger.info("Program '%s' configuration modified, replacing instances", name)
                 desired_states: dict[int, bool] = {}
                 for instance in self.processes[name]:
                     key = f"{instance.name}:{instance.index}"
@@ -322,6 +355,10 @@ class Supervisor:
                     self.runtime[key].desired_running = desired_states.get(instance.index, new_program.autostart)
 
         for name in added:
+            logger.info("Program '%s' added to configuration (numprocs=%d, autostart=%s)",
+                name, new_config.programs[name].numprocs, new_config.programs[name].autostart)
             self._add_program(name, new_config.programs[name], new_config.programs[name].autostart)
 
+        for name in unchanged:
+            logger.debug("Program '%s' unchanged, preserving existing instances", name)
         self.config = new_config

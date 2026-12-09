@@ -1,3 +1,4 @@
+import logging
 import os
 import shlex
 import signal
@@ -9,6 +10,7 @@ from typing import BinaryIO
 
 from src.config import ProgramConfig
 
+logger = logging.getLogger(__name__)
 
 class ProcessState(Enum):
     STOPPED = auto()
@@ -34,6 +36,10 @@ class ManagedProcess:
         self.exit_code: int | None = None
         self.error: str | None = None
         self.kill_sent: bool = False
+
+    @property
+    def identifier(self) -> str:
+        return f"{self.name}_{self.index}"
 
     @property
     def pid(self) -> int | None:
@@ -84,11 +90,12 @@ class ManagedProcess:
                 self.state = ProcessState.RUNNING
             else:
                 self.state = ProcessState.STARTING
-                
+            logger.info("%s started (pid=%d, state=%s)", self.identifier, self.process.pid, self.state.name)    
             return True
         except (OSError, ValueError) as error:
             self.error = str(error)
             self.state = ProcessState.BACKOFF
+            logger.error("%s failed to start: %s", self.identifier, self.error)
             return False
 
 
@@ -102,10 +109,16 @@ class ManagedProcess:
         self.exit_code = return_code
         if self.state is ProcessState.STARTING:
             self.state = ProcessState.BACKOFF
+            logger.warning("%s exited during startup (pid=%d, code=%d)",
+                self.identifier, self.process.pid, return_code)
         elif self.state is ProcessState.RUNNING:
             self.state = ProcessState.EXITED
+            logger.info("%s exited (pid=%d, code=%d)", self.identifier,
+                self.process.pid, return_code)
         elif self.state is ProcessState.STOPPING:
             self.state = ProcessState.STOPPED
+            logger.info("%s stopped (pid=%d, code=%d)", self.identifier,
+                self.process.pid, return_code)
         self.process = None
         return return_code
 
@@ -125,12 +138,16 @@ class ManagedProcess:
             os.killpg(self.process.pid, sig)
             self.state = ProcessState.STOPPING
             self.stop_time = time.monotonic()
+            logger.info("%s stopping (pid=%d, signal=%s)", self.identifier,
+                self.process.pid, self.config.stopsignal)
             return True
         except ProcessLookupError:
             self.poll()
             return False
         except OSError as error:
             self.error = str(error)
+            logger.error("%s failed to stop (pid=%d): %s", self.identifier,
+                self.process.pid, self.error)
             return False
 
     def update(self) -> None:
@@ -146,6 +163,8 @@ class ManagedProcess:
                 elapsed = now - self.start_time
                 if elapsed >= self.config.starttime:
                     self.state = ProcessState.RUNNING
+                    logger.info("%s successfully started (pid=%d, uptime=%.2fs)",
+                        self.identifier, self.process.pid, elapsed)
         elif self.state is ProcessState.STOPPING:
             if self.stop_time is not None and not self.kill_sent:
                 elapsed = now - self.stop_time
@@ -153,11 +172,17 @@ class ManagedProcess:
                     try:
                         os.killpg(self.process.pid, signal.SIGKILL)
                         self.kill_sent = True
+                        logger.warning("%s stop timeout exceeded (pid=%d, elapsed=%.2fs), SIGKILL sent",
+                            self.identifier, self.process.pid, elapsed)
                     except ProcessLookupError:
                         self.poll()
                         return
                     except OSError as error:
-                        self.error = str(error)
+                        error_string = str(error)
+                        if error_string != self.error:
+                            logger.error("%s failed to send SIGKILL (pid=%d): %s",
+                                self.identifier, self.process.pid, error_string)
+                        self.error = error_string
                         return
 
     def cleanup(self) -> None:
@@ -174,10 +199,13 @@ class ManagedProcess:
         try:
             os.killpg(self.process.pid, signal.SIGKILL)
             self.kill_sent = True
+            logger.info("%s cleanup: SIGKILL sent (pid=%d)", self.identifier, self.process.pid)
         except ProcessLookupError:
             pass
         except OSError as error:
             self.error = str(error)
+            logger.error("%s cleanup failed to send SIGKILL (pid=%d): %s",
+                self.identifier, self.process.pid, self.error)
             return
         
         try:
@@ -188,6 +216,8 @@ class ManagedProcess:
             return
         except (OSError, subprocess.TimeoutExpired) as error:
             self.error = str(error)
+            logger.error("%s cleanup failed while waiting for termination (pid=%d): %s",
+                self.identifier, self.process.pid, self.error)
             return
         
 

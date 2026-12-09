@@ -21,8 +21,8 @@ programs:
     
     worker:
         cmd: "/bin/sleep 60"
-        numprocs: 3
-        autostart: false
+        numprocs: 2
+        autostart: true
         autorestart: always
         exitcodes: 0
         starttime: 2
